@@ -1997,6 +1997,7 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         r set foo bar
         r config set rdb-key-save-delay 10000000
         r config set lua-time-limit 10
+        set dir [lindex [r config get dir] 1]
 
         set dbg [valkey_deferring_client]
         $dbg script debug yes
@@ -2006,11 +2007,12 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         set dbg_pid [get_child_pid 0]
 
         # serverCron doesn't reap children while a script is running. Send the
-        # commands in a single write, so the rewrite is started and killed right
-        # after the script, before serverCron runs.
+        # commands in a single write, so the rewrite is started after the first
+        # script and killed after the second, before serverCron runs.
         set rd [valkey_deferring_client]
         $rd write [format_command eval {while true do end} 0]
         $rd write [format_command bgrewriteaof]
+        $rd write [format_command eval {while true do end} 0]
         $rd write [format_command config set appendonly no]
         $rd flush
         wait_for_condition 50 100 {
@@ -2030,8 +2032,18 @@ start_server {tags {"scripting needs:debug external:skip tls:skip"} overrides {a
         }
 
         r script kill
+        # The second script holds the main thread, so serverCron cannot reap
+        # the debug child. Kill the rewrite child only once it has created its
+        # temp file, which it does after installing its SIGUSR1 handler.
+        wait_for_condition 1000 10 {
+            [llength [glob -nocomplain -directory $dir temp-rewriteaof-*.aof]] > 0
+        } else {
+            fail "AOF rewrite child did not create its temp file"
+        }
+        r script kill
         assert_error {*killed*} {$rd read}
         assert_match {*rewriting started*} [$rd read]
+        assert_error {*killed*} {$rd read}
         assert_equal OK [$rd read]
 
         # serverCron reaps the debug session child and stops tracking it. If
